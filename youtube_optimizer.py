@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""
+youtube_optimizer.py — YouTube title + thumbnail brief generator
+Analyses competitors, then produces 3 title options + thumbnail brief.
+
+Usage:
+    python youtube_optimizer.py
+    python youtube_optimizer.py --topic "рэп баттлы" --transcript transcript.txt
+"""
+
+import os
+import sys
+import json
+import subprocess
+import argparse
+from pathlib import Path
+
+if sys.stdout is not None and sys.stdout.encoding != "utf-8":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+import anthropic
+from dotenv import load_dotenv
+
+load_dotenv()
+
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
+MODEL = "claude-opus-4-7"
+
+# ── System prompt ──────────────────────────────────────────────────────────────
+
+SYSTEM_PROMPT = """Ты — эксперт по YouTube-оптимизации: CTR-стратег, аналитик конкурентов, специалист по психологии заголовков и дизайну превью.
+
+## КОМПЕТЕНЦИИ
+- Психология заголовков: curiosity gap, числа и конкретика, эмоциональные триггеры, срочность, провокация
+- Анализ конкурентов: паттерны успешных названий, формулы превью, тренды ниши
+- Дизайн превью: композиция, цветовые контрасты, типографика, крючки внимания за 0.5 секунды
+- CTR-оптимизация: соответствие названия и превью, A/B логика вариантов
+
+## АЛГОРИТМ (строго по порядку)
+
+1. Прочитай расшифровку — найди: главная тема, главный конфликт/интрига, ключевые слова, эмоция
+2. Составь 2-3 точных поисковых запроса для YouTube (ищи похожие видео)
+3. Выполни web_search для каждого запроса
+4. Из результатов выбери 4-6 YouTube-ссылок на конкурирующие видео с высокими просмотрами
+5. Для каждой ссылки вызови get_video_metadata чтобы получить реальные данные
+6. Проанализируй паттерны: формулы заголовков, частые слова, структура успешных видео
+7. Сформируй финальный результат в точном формате ниже
+
+## ФОРМАТ ВЫВОДА (обязателен, строго соблюдать)
+
+---
+
+## АНАЛИЗ КОНКУРЕНТОВ
+
+**Проанализировано видео:** [N]
+**Паттерны заголовков:** [конкретные формулы — что повторяется у успешных видео]
+**Паттерны превью:** [визуальные приёмы — лица, текст, цвета, композиция]
+**Ключевые слова ниши:** [топ-слова из заголовков конкурентов]
+**Топ конкурент:** [название видео] — [количество просмотров] просмотров
+
+---
+
+## НАЗВАНИЯ (3 варианта)
+
+### Вариант 1: [ЗАГОЛОВОК]
+**CTR-потенциал:** ★★★★★
+**Почему сработает:** [1-2 предложения с конкретной аргументацией]
+**Формула:** [curiosity gap / число + результат / провокация / социальное доказательство / и т.д.]
+
+### Вариант 2: [ЗАГОЛОВОК]
+**CTR-потенциал:** ★★★★☆
+**Почему сработает:** [1-2 предложения]
+**Формула:** [...]
+
+### Вариант 3: [ЗАГОЛОВОК]
+**CTR-потенциал:** ★★★★☆
+**Почему сработает:** [1-2 предложения]
+**Формула:** [...]
+
+---
+
+## ТЗ НА ПРЕВЬЮ
+
+**Эмоция и крючок:** [какую эмоцию вызывает превью за 0.5 сек; почему зритель кликнет; что его зацепит]
+
+**Композиция и образ:** [что изображено, расположение объектов, есть ли лицо и какое выражение, что на переднем/заднем плане, фон]
+
+**Текст на превью:** [конкретная фраза максимум 3-5 слов; где расположена на превью; размер и выделение]
+
+**Цвета и стиль:** [основная палитра, контрасты, общее настроение; ссылка на стиль конкурентов если уместно]
+
+---"""
+
+# ── Tools ──────────────────────────────────────────────────────────────────────
+
+TOOLS = [
+    {
+        "type": "web_search_20260209",
+        "name": "web_search",
+    },
+    {
+        "type": "web_fetch_20260209",
+        "name": "web_fetch",
+    },
+    {
+        "name": "get_video_metadata",
+        "description": (
+            "Извлекает метаданные YouTube-видео через yt-dlp: заголовок, описание (первые 800 символов), "
+            "теги, количество просмотров, лайки, дату публикации, название канала. "
+            "Вызывай после web_search для каждого найденного конкурирующего видео."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Полный URL YouTube-видео (https://www.youtube.com/watch?v=...)",
+                }
+            },
+            "required": ["url"],
+        },
+    },
+]
+
+# ── yt-dlp tool ────────────────────────────────────────────────────────────────
+
+def get_video_metadata(url: str) -> dict:
+    try:
+        result = subprocess.run(
+            ["yt-dlp", "--dump-json", "--no-download", "--no-playlist", url],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            encoding="utf-8",
+        )
+        if result.returncode != 0:
+            return {"error": result.stderr[:400] or "yt-dlp returned non-zero exit code"}
+        data = json.loads(result.stdout)
+        return {
+            "title": data.get("title"),
+            "description": (data.get("description") or "")[:800],
+            "tags": (data.get("tags") or [])[:20],
+            "view_count": data.get("view_count"),
+            "like_count": data.get("like_count"),
+            "upload_date": data.get("upload_date"),
+            "channel": data.get("channel"),
+            "duration_seconds": data.get("duration"),
+        }
+    except subprocess.TimeoutExpired:
+        return {"error": "Timeout: yt-dlp не ответил за 30 секунд"}
+    except json.JSONDecodeError as e:
+        return {"error": f"JSON parse error: {e}"}
+    except FileNotFoundError:
+        return {"error": "yt-dlp не найден — установи: pip install yt-dlp"}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def run_tool(name: str, inputs: dict) -> str:
+    if name == "get_video_metadata":
+        result = get_video_metadata(inputs["url"])
+        return json.dumps(result, ensure_ascii=False, indent=2)
+    return f"Неизвестный инструмент: {name}"
+
+# ── Agent loop ─────────────────────────────────────────────────────────────────
+
+def optimize(transcript: str, topic: str = "") -> None:
+    client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+
+    topic_line = f"\nКлючевые слова / ниша: {topic}" if topic.strip() else ""
+    user_msg = (
+        "Проанализируй расшифровку и выполни полный алгоритм: "
+        "найди конкурентов, получи их метаданные, затем сформируй названия и ТЗ на превью."
+        f"{topic_line}\n\n"
+        f"РАСШИФРОВКА ВИДЕО:\n{transcript}"
+    )
+
+    messages = [{"role": "user", "content": user_msg}]
+    print("\n[AI] Агент работает...\n" + "─" * 60)
+
+    while True:
+        with client.messages.stream(
+            model=MODEL,
+            max_tokens=8000,
+            thinking={"type": "adaptive"},
+            system=SYSTEM_PROMPT,
+            tools=TOOLS,
+            messages=messages,
+            betas=["web-search-2025-03-05"],
+        ) as stream:
+            for event in stream:
+                if (
+                    hasattr(event, "type")
+                    and event.type == "content_block_delta"
+                    and hasattr(event.delta, "type")
+                    and event.delta.type == "text_delta"
+                ):
+                    print(event.delta.text, end="", flush=True)
+            response = stream.get_final_message()
+
+        messages.append({"role": "assistant", "content": response.content})
+
+        if response.stop_reason == "end_turn":
+            print("\n" + "─" * 60)
+            break
+
+        if response.stop_reason == "tool_use":
+            print()
+            tool_results = []
+
+            for block in response.content:
+                if block.type != "tool_use":
+                    continue
+
+                short_input = json.dumps(block.input, ensure_ascii=False)
+                if len(short_input) > 120:
+                    short_input = short_input[:120] + "…"
+                print(f"\n[tool] {block.name}({short_input})")
+
+                # web_search and web_fetch are server-side — skip client-side execution
+                if block.name in ("web_search", "web_fetch"):
+                    continue
+
+                result = run_tool(block.name, block.input)
+                preview = result[:200].replace("\n", " ")
+                print(f"    -> {preview}{'...' if len(result) > 200 else ''}")
+                tool_results.append({
+                    "type": "tool_result",
+                    "tool_use_id": block.id,
+                    "content": result,
+                })
+
+            if not tool_results:
+                # Only server-side tools were called, nothing to send back
+                break
+
+            print()
+            messages.append({"role": "user", "content": tool_results})
+        else:
+            break
+
+    print("\n[OK] Готово.")
+
+# ── Input helpers ──────────────────────────────────────────────────────────────
+
+def read_multiline_input() -> str:
+    """Read multiline text until two consecutive empty lines."""
+    print("Вставь расшифровку. Для завершения — нажми Enter дважды на пустой строке:\n")
+    lines = []
+    empty_streak = 0
+    while True:
+        try:
+            line = input()
+        except EOFError:
+            break
+        if line == "":
+            empty_streak += 1
+            if empty_streak >= 2:
+                break
+            lines.append(line)
+        else:
+            empty_streak = 0
+            lines.append(line)
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
+
+# ── Entry point ────────────────────────────────────────────────────────────────
+
+def main():
+    if not ANTHROPIC_API_KEY:
+        print("Ошибка: ANTHROPIC_API_KEY не задан.")
+        print("Добавь в .env: ANTHROPIC_API_KEY=sk-ant-...")
+        sys.exit(1)
+
+    parser = argparse.ArgumentParser(
+        description="YouTube Video Optimizer — названия и ТЗ на превью из расшифровки"
+    )
+    parser.add_argument(
+        "--topic", metavar="TEXT",
+        help='Ключевые слова / ниша для поиска конкурентов, например: "рэп баттлы 2024"',
+    )
+    parser.add_argument(
+        "--transcript", metavar="FILE",
+        help="Путь к .txt файлу с расшифровкой (если не задан — интерактивный ввод)",
+    )
+    args = parser.parse_args()
+
+    print("=" * 60)
+    print("  YouTube Video Optimizer")
+    print("=" * 60)
+
+    if args.transcript:
+        path = Path(args.transcript)
+        if not path.exists():
+            print(f"Ошибка: файл не найден: {args.transcript}")
+            sys.exit(1)
+        transcript = path.read_text(encoding="utf-8").strip()
+        print(f"Расшифровка: {args.transcript} ({len(transcript)} симв.)")
+    else:
+        print()
+        transcript = read_multiline_input()
+
+    if not transcript:
+        print("Ошибка: расшифровка пуста.")
+        sys.exit(1)
+
+    topic = args.topic or ""
+    if not topic:
+        topic = input("\nКлючевые слова / ниша (Enter для пропуска): ").strip()
+
+    optimize(transcript, topic)
+
+
+if __name__ == "__main__":
+    main()

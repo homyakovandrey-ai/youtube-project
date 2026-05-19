@@ -10,7 +10,6 @@ knowledge/
 memory/
 
 # Generated data (not code)
-competitor_vault/
 script_agent/vault/
 script_agent/output/
 script_agent/knowledge/

@@ -1,0 +1,41 @@
+# Secrets
+.env
+*.env
+
+# Personal assistant config
+CLAUDE.md
+MCP-AUTH.md
+.mcp.json
+knowledge/
+memory/
+
+# Generated output (PDFs etc.)
+output/
+
+# Claude Code local config
+.claude/
+
+# Generated data (not code)
+script_agent/vault/
+script_agent/output/
+script_agent/knowledge/
+
+# Other script_agent scripts (separate project)
+script_agent/app.py
+script_agent/script_agent.py
+script_agent/ingest.py
+script_agent/link_vault.py
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docs / exports
+*.docx

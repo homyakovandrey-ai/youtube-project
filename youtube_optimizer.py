@@ -9,7 +9,9 @@ Usage:
 """
 
 import os
+import re
 import sys
+import time
 import json
 import subprocess
 import argparse
@@ -25,6 +27,7 @@ load_dotenv()
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
 MODEL = "claude-opus-4-7"
+VAULT_PATH = Path(__file__).parent / "competitor_vault" / "Ютуб Проджект"
 
 # ── System prompt ──────────────────────────────────────────────────────────────
 
@@ -89,18 +92,42 @@ SYSTEM_PROMPT = """Ты — эксперт по YouTube-оптимизации: 
 
 **Цвета и стиль:** [основная палитра, контрасты, общее настроение; ссылка на стиль конкурентов если уместно]
 
+---
+
+## МАКЕТ ПРЕВЬЮ (JSON)
+
+Выведи JSON-блок с описанием всех визуальных зон макета для программной отрисовки.
+x, y, w, h — координаты и размеры в процентах (0–100) от размера превью (16:9).
+
+```json
+{
+  "background_color": "#hex",
+  "elements": [
+    {
+      "id": 1,
+      "label": "Название зоны",
+      "x": 0,
+      "y": 0,
+      "w": 60,
+      "h": 100,
+      "color": "#hex",
+      "text": "ТЕКСТ НА ЗОНЕ или null",
+      "description": "Подробное описание: что изображено, почему здесь, визуальный эффект"
+    }
+  ]
+}
+```
+
+Включить все зоны: фон, главное изображение (лицо / персонаж / объект), текстовые блоки, акценты (стрелки, круги, рамки), логотип/канал если нужен.
+
 ---"""
 
 # ── Tools ──────────────────────────────────────────────────────────────────────
 
 TOOLS = [
     {
-        "type": "web_search_20260209",
+        "type": "web_search_20250305",
         "name": "web_search",
-    },
-    {
-        "type": "web_fetch_20260209",
-        "name": "web_fetch",
     },
     {
         "name": "get_video_metadata",
@@ -156,6 +183,52 @@ def get_video_metadata(url: str) -> dict:
         return {"error": str(e)}
 
 
+# ── Vault loader ──────────────────────────────────────────────────────────────
+
+def load_vault_context(vault_path: Path = VAULT_PATH) -> str:
+    """Read competitor vault notes and return them formatted as context for Claude."""
+    if not vault_path.exists():
+        return ""
+
+    sections = []
+
+    # Include index files in full (compact summaries with view counts)
+    for name in ["📋 По формулам.md", "📋 По темам.md", "📋 По каналам.md"]:
+        f = vault_path / name
+        if f.exists():
+            sections.append(f.read_text(encoding="utf-8").strip())
+
+    # Include key sections from each video note
+    video_blocks = []
+    for md_file in sorted(vault_path.glob("20*.md")):
+        content = md_file.read_text(encoding="utf-8")
+
+        title_m = re.search(r'^title:\s*"(.+)"', content, re.MULTILINE)
+        views_m = re.search(r'^views:\s*(\d+)', content, re.MULTILINE)
+        title = title_m.group(1) if title_m else md_file.stem
+        views = int(views_m.group(1)) if views_m else 0
+        views_str = f"{views // 1000}K" if views >= 1000 else str(views)
+
+        parts = [f"**{title}** ({views_str} просмотров)"]
+        for section in ("Название", "Превью", "Что позаимствовать"):
+            m = re.search(rf"## {section}\n(.*?)(?=\n## |\Z)", content, re.DOTALL)
+            if m:
+                body = m.group(1).strip()
+                if len(body) > 500:
+                    body = body[:500] + "…"
+                parts.append(f"### {section}\n{body}")
+
+        video_blocks.append("\n".join(parts))
+
+    if video_blocks:
+        sections.append("## Детальный анализ видео конкурентов\n\n" + "\n\n---\n\n".join(video_blocks))
+
+    if not sections:
+        return ""
+
+    return "# БАЗА ЗНАНИЙ: анализ конкурентов из Obsidian\n\n" + "\n\n---\n\n".join(sections)
+
+
 def run_tool(name: str, inputs: dict) -> str:
     if name == "get_video_metadata":
         result = get_video_metadata(inputs["url"])
@@ -164,39 +237,56 @@ def run_tool(name: str, inputs: dict) -> str:
 
 # ── Agent loop ─────────────────────────────────────────────────────────────────
 
-def optimize(transcript: str, topic: str = "") -> None:
+def optimize(transcript: str, topic: str = "", vault_context: str = "") -> str:
     client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
 
     topic_line = f"\nКлючевые слова / ниша: {topic}" if topic.strip() else ""
+    vault_section = (
+        f"\n\n---\n\n{vault_context}\n\n---\n\n"
+        if vault_context else ""
+    )
     user_msg = (
         "Проанализируй расшифровку и выполни полный алгоритм: "
-        "найди конкурентов, получи их метаданные, затем сформируй названия и ТЗ на превью."
-        f"{topic_line}\n\n"
+        "найди конкурентов через web_search, получи их метаданные, "
+        "а также опирайся на базу знаний конкурентов из Obsidian (если она предоставлена) — "
+        "используй её паттерны формул, превью и данные по просмотрам при формировании финального результата."
+        f"{topic_line}{vault_section}\n\n"
         f"РАСШИФРОВКА ВИДЕО:\n{transcript}"
     )
 
     messages = [{"role": "user", "content": user_msg}]
     print("\n[AI] Агент работает...\n" + "─" * 60)
+    output_chunks: list[str] = []
 
     while True:
-        with client.messages.stream(
-            model=MODEL,
-            max_tokens=8000,
-            thinking={"type": "adaptive"},
-            system=SYSTEM_PROMPT,
-            tools=TOOLS,
-            messages=messages,
-            betas=["web-search-2025-03-05"],
-        ) as stream:
-            for event in stream:
-                if (
-                    hasattr(event, "type")
-                    and event.type == "content_block_delta"
-                    and hasattr(event.delta, "type")
-                    and event.delta.type == "text_delta"
-                ):
-                    print(event.delta.text, end="", flush=True)
-            response = stream.get_final_message()
+        for attempt in range(5):
+            try:
+                with client.beta.messages.stream(
+                    model=MODEL,
+                    max_tokens=8000,
+                    system=SYSTEM_PROMPT,
+                    tools=TOOLS,
+                    messages=messages,
+                    betas=["web-search-2025-03-05"],
+                ) as stream:
+                    for event in stream:
+                        if (
+                            hasattr(event, "type")
+                            and event.type == "content_block_delta"
+                            and hasattr(event.delta, "type")
+                            and event.delta.type == "text_delta"
+                        ):
+                            print(event.delta.text, end="", flush=True)
+                            output_chunks.append(event.delta.text)
+                    response = stream.get_final_message()
+                break
+            except anthropic.APIStatusError as e:
+                if "overloaded" in str(e).lower() and attempt < 4:
+                    wait = 30 * (attempt + 1)
+                    print(f"\n[!] Сервер перегружен, жду {wait}с и повторяю...", flush=True)
+                    time.sleep(wait)
+                else:
+                    raise
 
         messages.append({"role": "assistant", "content": response.content})
 
@@ -240,6 +330,7 @@ def optimize(transcript: str, topic: str = "") -> None:
             break
 
     print("\n[OK] Готово.")
+    return "".join(output_chunks)
 
 # ── Input helpers ──────────────────────────────────────────────────────────────
 
@@ -309,7 +400,21 @@ def main():
     if not topic:
         topic = input("\nКлючевые слова / ниша (Enter для пропуска): ").strip()
 
-    optimize(transcript, topic)
+    vault_context = load_vault_context()
+    if vault_context:
+        note_count = len(re.findall(r"^## Детальный анализ|^---$", vault_context, re.MULTILINE))
+        print(f"[Vault] База знаний загружена ({len(vault_context)} симв.)")
+    else:
+        print("[Vault] База знаний не найдена, работаю только через веб-поиск")
+
+    full_text = optimize(transcript, topic, vault_context)
+    if full_text:
+        from pdf_report import build_pdf
+        pdf_path = build_pdf(full_text, topic or "YouTube видео")
+        if pdf_path:
+            print(f"\n[PDF] Отчёт сохранён: {pdf_path}")
+            import os
+            os.startfile(pdf_path)
 
 
 if __name__ == "__main__":

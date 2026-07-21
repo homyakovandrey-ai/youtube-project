@@ -4,13 +4,17 @@ pdf_report.py — builds a PDF report from youtube_optimizer output.
 
 Pages:
   1. Competitor analysis
-  2. Title options (3 variants)
-  3. Thumbnail visual mockup (16:9 diagram + legend + ТЗ)
+  2. Audience (ЦА-clone) evaluation
+  3. Competitor thumbnail references (screenshots)
+  4. Title options
+  5. Thumbnail visual mockup (16:9 diagram + legend + ТЗ)
 """
 
 import json
 import re
+import urllib.request
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 
 from reportlab.lib import colors
@@ -20,7 +24,7 @@ from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
-    Paragraph, SimpleDocTemplate, Spacer, PageBreak, Table, TableStyle
+    Paragraph, SimpleDocTemplate, Spacer, PageBreak, Table, TableStyle, Image as RLImage
 )
 from reportlab.platypus.flowables import HRFlowable
 from reportlab.graphics.shapes import Drawing, Rect, String, Circle
@@ -70,7 +74,7 @@ def _make_styles():
 # ── Section parsers ────────────────────────────────────────────────────────────
 
 def _section(text: str, header: str, stop: str = r"##|\Z") -> str:
-    m = re.search(rf"## {re.escape(header)}\n(.*?)(?={stop})", text, re.DOTALL | re.IGNORECASE)
+    m = re.search(rf"## {re.escape(header)}[^\n]*\n(.*?)(?={stop})", text, re.DOTALL | re.IGNORECASE)
     return m.group(1).strip() if m else ""
 
 
@@ -112,7 +116,7 @@ def _page_analysis(story, text: str, styles):
     story.append(Paragraph("Анализ конкурентов", styles["h1"]))
     story.append(HRFlowable(width="100%", thickness=1, color=HexColor("#1a73e8"), spaceAfter=8))
 
-    body = _section(text, "АНАЛИЗ КОНКУРЕНТОВ", r"## НАЗВАНИЯ|## ТЗ|## МАКЕТ|\Z")
+    body = _section(text, "АНАЛИЗ КОНКУРЕНТОВ", r"## ОЦЕНКА|## РЕФЕРЕНСЫ|## НАЗВАНИЯ|## ТЗ|## МАКЕТ|\Z")
     if not body:
         story.append(Paragraph("Секция анализа конкурентов не найдена.", styles["body"]))
         story.append(PageBreak())
@@ -133,7 +137,150 @@ def _page_analysis(story, text: str, styles):
     story.append(PageBreak())
 
 
-# ── Page 2: Title options ──────────────────────────────────────────────────────
+# ── Page: ЦА-clone audience evaluation ──────────────────────────────────────────
+
+def _page_audience(story, text: str, styles):
+    body = _section(text, "ОЦЕНКА ЦА-КЛОНОВ", r"## РЕФЕРЕНСЫ|## НАЗВАНИЯ|## ТЗ|## МАКЕТ|\Z")
+    if not body:
+        return
+
+    story.append(Paragraph("Оценка целевой аудитории", styles["h1"]))
+    story.append(HRFlowable(width="100%", thickness=1, color=HexColor("#1a73e8"), spaceAfter=8))
+
+    blocks = re.split(r"### (ЦА-агент \d[^\n]*)", body)
+    # blocks[0] is any preamble before the first "### ЦА-агент" header
+    preamble = blocks[0].strip()
+    if preamble:
+        for line in preamble.split("\n"):
+            line = line.strip()
+            if line:
+                story.append(Paragraph(_strip_markdown(line), styles["body"]))
+
+    for i in range(1, len(blocks), 2):
+        heading = blocks[i].strip()
+        block = blocks[i + 1].strip() if i + 1 < len(blocks) else ""
+
+        story.append(Spacer(1, 4))
+        story.append(Paragraph(heading, styles["h2"]))
+
+        for line in block.split("\n"):
+            line = line.strip()
+            if not line:
+                story.append(Spacer(1, 2))
+                continue
+            if line.startswith("#"):
+                story.append(Paragraph(_strip_markdown(line), styles["h3"]))
+            else:
+                story.append(Paragraph(_strip_markdown(line), styles["small"]))
+
+        story.append(Spacer(1, 6))
+        story.append(HRFlowable(width="100%", thickness=0.5, color=HexColor("#cccccc"), spaceAfter=4))
+
+    story.append(PageBreak())
+
+
+# ── Thumbnail downloader ───────────────────────────────────────────────────────
+
+def _download_thumbnail(url: str):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return BytesIO(resp.read())
+    except Exception:
+        return None
+
+
+# ── Page 2: Competitor thumbnail references ────────────────────────────────────
+
+_REF_IMG_W = 95 * mm
+_REF_IMG_H = _REF_IMG_W * 9 / 16
+
+
+def _page_references(story, text: str, styles):
+    story.append(Paragraph("Референсы превью конкурентов", styles["h1"]))
+    story.append(HRFlowable(width="100%", thickness=1, color=HexColor("#1a73e8"), spaceAfter=8))
+
+    body = _section(text, "РЕФЕРЕНСЫ ПРЕВЬЮ КОНКУРЕНТОВ", r"## НАЗВАНИЯ|## ТЗ|## МАКЕТ|\Z")
+    if not body:
+        story.append(Paragraph("Секция референсов не найдена.", styles["body"]))
+        story.append(PageBreak())
+        return
+
+    refs = re.split(r"### Референс \d+:", body)
+    for i, block in enumerate(refs):
+        block = block.strip()
+        if not block:
+            continue
+
+        lines = block.split("\n")
+        title_line = lines[0].strip().strip("*").strip()
+        rest = "\n".join(lines[1:])
+
+        url_m = re.search(r"\*\*URL превью:\*\*\s*(https?://\S+)", rest)
+        url = url_m.group(1).strip().rstrip(").,") if url_m else ""
+
+        views_m = re.search(r"\*\*Просмотры:\*\*\s*(.+)", rest)
+        views = views_m.group(1).strip() if views_m else ""
+
+        works_m = re.search(r"\*\*Что работает[^*]*:\*\*\n(.*?)(?=\*\*Что не работает|\Z)", rest, re.DOTALL)
+        works_text = works_m.group(1).strip() if works_m else ""
+
+        doesnt_m = re.search(r"\*\*Что не работает[^*]*:\*\*\n(.*?)(?=###|\Z)", rest, re.DOTALL)
+        doesnt_text = doesnt_m.group(1).strip() if doesnt_m else ""
+
+        # Download thumbnail
+        img_element = None
+        if url:
+            img_data = _download_thumbnail(url)
+            if img_data:
+                try:
+                    img_element = RLImage(img_data, width=_REF_IMG_W, height=_REF_IMG_H)
+                except Exception:
+                    img_element = None
+
+        # Build analysis cell
+        analysis = []
+        analysis.append(Paragraph(f"<b>{title_line}</b>", styles["h3"]))
+        if views:
+            analysis.append(Paragraph(f"Просмотров: {views}", styles["small"]))
+        if works_text:
+            analysis.append(Spacer(1, 5))
+            analysis.append(Paragraph("<b>✓ Что работает:</b>", styles["body"]))
+            for line in works_text.split("\n"):
+                line = line.strip().lstrip("- •").strip()
+                if line:
+                    analysis.append(Paragraph(f"  • {_strip_markdown(line)}", styles["small"]))
+        if doesnt_text:
+            analysis.append(Spacer(1, 5))
+            analysis.append(Paragraph("<b>✗ Что не работает:</b>", styles["body"]))
+            for line in doesnt_text.split("\n"):
+                line = line.strip().lstrip("- •").strip()
+                if line:
+                    analysis.append(Paragraph(f"  • {_strip_markdown(line)}", styles["small"]))
+
+        if img_element:
+            tbl = Table([[img_element, analysis]], colWidths=[_REF_IMG_W + 4 * mm, None])
+            tbl.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (1, 0), (1, 0), 8),
+                ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+            ]))
+            story.append(tbl)
+        else:
+            story.append(Paragraph(f"<b>{title_line}</b>", styles["h3"]))
+            if url:
+                story.append(Paragraph(f"[превью недоступно: {url[:60]}…]", styles["small"]))
+            for p in analysis[1:]:
+                story.append(p)
+
+        story.append(Spacer(1, 8))
+        story.append(HRFlowable(width="100%", thickness=0.5, color=HexColor("#cccccc"), spaceAfter=6))
+
+    story.append(PageBreak())
+
+
+# ── Page 3: Title options ──────────────────────────────────────────────────────
 
 def _page_titles(story, text: str, styles):
     story.append(Paragraph("Варианты названий", styles["h1"]))
@@ -316,6 +463,8 @@ def build_pdf(text: str, topic: str = "YouTube видео") -> str | None:
 
     story = []
     _page_analysis(story, text, styles)
+    _page_audience(story, text, styles)
+    _page_references(story, text, styles)
     _page_titles(story, text, styles)
     _page_mockup(story, text, layout, styles)
 

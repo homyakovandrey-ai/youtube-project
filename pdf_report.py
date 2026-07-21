@@ -12,6 +12,7 @@ Pages:
 
 import json
 import re
+import sys
 import urllib.request
 from datetime import datetime
 from io import BytesIO
@@ -33,20 +34,55 @@ from reportlab.lib.colors import HexColor, white, black
 
 
 # ── Font registration ──────────────────────────────────────────────────────────
+#
+# The report is in Russian, so the chosen font must cover Cyrillic — built-in
+# PDF fonts (Helvetica etc.) don't. DejaVu Sans is bundled in fonts/ so this
+# works identically on Windows/macOS/Linux without relying on what happens to
+# be installed on the system; system fonts are only a fallback.
+
+_BUNDLED_FONT_DIR = Path(__file__).parent / "fonts"
+
+_SYSTEM_FONT_DIRS = {
+    "win32": [Path("C:/Windows/Fonts")],
+    "darwin": [
+        Path("/System/Library/Fonts/Supplemental"),
+        Path("/Library/Fonts"),
+        Path.home() / "Library/Fonts",
+    ],
+}
+_LINUX_FONT_DIRS = [
+    Path("/usr/share/fonts/truetype/dejavu"),
+    Path("/usr/share/fonts/truetype/liberation"),
+    Path.home() / ".fonts",
+    Path.home() / ".local/share/fonts",
+]
+
 
 def _register_fonts():
-    font_dir = Path("C:/Windows/Fonts")
     candidates = [
-        ("Arial", "Arial-Bold", "arial.ttf", "arialbd.ttf"),
         ("DejaVu", "DejaVu-Bold", "DejaVuSans.ttf", "DejaVuSans-Bold.ttf"),
+        ("Arial", "Arial-Bold", "arial.ttf", "arialbd.ttf"),
+        ("Arial", "Arial-Bold", "Arial.ttf", "Arial Bold.ttf"),
+        ("LiberationSans", "LiberationSans-Bold", "LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf"),
     ]
-    for reg, regb, fn, fnb in candidates:
-        p, pb = font_dir / fn, font_dir / fnb
-        if p.exists() and pb.exists():
-            pdfmetrics.registerFont(TTFont(reg, str(p)))
-            pdfmetrics.registerFont(TTFont(regb, str(pb)))
-            return reg, regb
-    # Fallback: built-in Helvetica (no Cyrillic, but won't crash)
+    font_dirs = [_BUNDLED_FONT_DIR] + _SYSTEM_FONT_DIRS.get(sys.platform, []) + _LINUX_FONT_DIRS
+
+    for font_dir in font_dirs:
+        for reg, regb, fn, fnb in candidates:
+            p, pb = font_dir / fn, font_dir / fnb
+            if p.exists() and pb.exists():
+                pdfmetrics.registerFont(TTFont(reg, str(p)))
+                pdfmetrics.registerFont(TTFont(regb, str(pb)))
+                return reg, regb
+
+    # Last resort: built-in Helvetica has no Cyrillic glyphs, so Russian text
+    # would render blank — surface that loudly instead of failing silently.
+    print(
+        "[pdf_report] WARNING: no Cyrillic-capable font found (checked "
+        f"{_BUNDLED_FONT_DIR} and system font dirs) — falling back to "
+        "Helvetica, Russian text will not render correctly.",
+        file=sys.stderr,
+    )
     return "Helvetica", "Helvetica-Bold"
 
 

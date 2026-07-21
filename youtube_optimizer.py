@@ -448,8 +448,17 @@ def main():
         pdf_path = build_pdf(full_text, topic or "YouTube видео")
         if pdf_path:
             print(f"\n[PDF] Отчёт сохранён: {pdf_path}")
-            import os
-            os.startfile(pdf_path)
+            _open_file(pdf_path)
+
+
+def _open_file(path: str) -> None:
+    """Open a file with the OS default application (Windows/macOS/Linux)."""
+    if sys.platform == "win32":
+        os.startfile(path)
+    elif sys.platform == "darwin":
+        subprocess.run(["open", path], check=False)
+    else:
+        subprocess.run(["xdg-open", path], check=False)
 
 
 if __name__ == "__main__":
